@@ -18,6 +18,7 @@ mod switch_in_this_window_tests;
 #[cfg(test)]
 mod switch_to_tab_tests;
 pub mod view;
+mod word_replacement;
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, Weak};
@@ -488,6 +489,7 @@ impl CommandPanel {
             TextInput::new("Search or enter address", cx)
                 .folding_pasted_lines()
                 .passing_idle_history()
+                .replacing_words_when_asked()
         }))
     }
 
@@ -841,6 +843,7 @@ impl CommandPanel {
             .and_then(|pending| pending.keyword)
             .filter(|keyword| next.starts_with(&keyword.from))
             .or_else(|| keyword_by_space(&before, &next));
+        let space = self.space_just_typed(keyword.as_ref(), &before, &next, edit, cx);
         if self.scope.is_none()
             && self.keyword_scopes
             && let Some(by_space) = keyword
@@ -868,6 +871,7 @@ impl CommandPanel {
             }
         }
         self.typed = next;
+        self.replace_word_at(space, cx);
         self.edited = true;
         self.split_from = state
             .active_tab(window.as_str())
