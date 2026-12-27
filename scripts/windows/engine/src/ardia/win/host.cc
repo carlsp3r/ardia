@@ -2554,6 +2554,7 @@ void Host::ReleaseTabsInApp(TabStripModel* model) {
 
 void Host::LetGoOfMovedTab(content::WebContents* contents,
                            const std::string& key) {
+  PageLinks::Refresh(contents);
   auto left = std::ranges::find_if(hosted_, [&key](const auto& entry) {
     return entry.second.shown == key;
   });

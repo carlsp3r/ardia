@@ -842,9 +842,9 @@ void DesktopHostCore::ReleaseTabsInApp(
     }
     tabs_.erase(key);
     offers_.erase(DesktopTabObserver::TabIdOf(contents));
-    let_go.Run(contents, key);
     ardiacore::ForgetTabShownByHost(contents);
     observer->ReleaseKey(true);
+    let_go.Run(contents, key);
   }
 }
 

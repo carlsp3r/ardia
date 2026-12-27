@@ -9,6 +9,8 @@ REPO = pathlib.Path(__file__).resolve().parents[3]
 CORE = REPO / 'engine/ardiacore-desktop/src/ardia/desktop/ac_desktop_host_core.cc'
 LINUX = REPO / 'engine/ardiacore-linux/src/ardia/linux/ac_linux_app_host.cc'
 WINDOWS = REPO / 'scripts/windows/engine/src/ardia/win/host.cc'
+LINKS = WINDOWS.parent / 'page_links.cc'
+LINKS_SESSION = WINDOWS.parent / 'page_links_session.cc'
 
 PRELUDE = r'''
 #include <algorithm>
@@ -180,6 +182,10 @@ void SetOwner(HostUnderTest& host, Browser* b, const std::string& key) { host.ho
 
 WINDOWS_HOST = r'''
 using TabState = DesktopTabObserver;
+struct PageLinks {
+  static std::map<content::WebContents*, int>& Refreshed() { static std::map<content::WebContents*, int> all; return all; }
+  static void Refresh(content::WebContents* c) { assert(c->observer->key().empty()); ++Refreshed()[c]; }
+};
 bool IsWindow(int window) { return window != 0; }
 bool WindowOf(BrowserWindowInterface*) { return true; }
 struct Host : TabStripModelObserver {
@@ -208,7 +214,7 @@ struct Host : TabStripModelObserver {
 };
 __HOST__
 using HostUnderTest = Host;
-void CheckHost(HostUnderTest&, content::WebContents*, const std::string&) {}
+void CheckHost(HostUnderTest&, content::WebContents* moved, const std::string&) { assert(PageLinks::Refreshed()[moved] > 0); }
 void SetOwner(HostUnderTest&, Browser*, const std::string&) {}
 '''
 
@@ -349,6 +355,95 @@ int main() {
 '''
 
 
+KEYS = r'''
+#include <cassert>
+#include <cstdio>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <vector>
+namespace base {
+struct DictValue {
+  std::string text;
+  void Set(const std::string& key, const std::string& value) { text += key + "=" + value + ";"; }
+  void Set(const std::string&, bool) {}
+};
+std::optional<std::string> WriteJson(const DictValue& value) { return value.text; }
+}
+namespace content {
+struct RenderFrameHost { int id; std::string config; int GetGlobalId() const { return id; } };
+struct WebContents {
+  std::vector<RenderFrameHost*> frames;
+  std::string key;
+  template <typename F> void ForEachRenderFrameHost(F f) { for (RenderFrameHost* frame : frames) f(frame); }
+};
+}
+struct TabState {
+  std::string key_;
+  const std::string& key() const { return key_; }
+  static TabState* FromWebContents(content::WebContents* c) { static std::map<content::WebContents*, TabState> all; all[c].key_ = c->key; return &all[c]; }
+};
+struct LinkKeys { std::string peek = "shift", split = "altShift"; std::set<std::string> other_site_pages; };
+LinkKeys& Keys() { static LinkKeys keys; return keys; }
+std::string SplitLinkKey() { return Keys().split; }
+int& ConfigGeneration() { static int generation = 0; return generation; }
+bool ScriptableDocument(content::RenderFrameHost*) { return true; }
+struct Agent {
+  content::RenderFrameHost* frame;
+  explicit operator bool() const { return frame; }
+  Agent* operator->() { return this; }
+  void Configure(const std::string& json) { frame->config = json; }
+  void Sync(const std::string& json, bool) { frame->config = json; }
+};
+Agent AgentFor(content::RenderFrameHost* frame) { return {frame}; }
+struct PageLinks {
+  content::WebContents* contents_;
+  int last_pushed_config_ = -1;
+  std::string last_pushed_key_;
+  std::set<int> frames_;
+  static std::map<content::WebContents*, PageLinks*>& All() { static std::map<content::WebContents*, PageLinks*> all; return all; }
+  explicit PageLinks(content::WebContents* c) : contents_(c) { All()[c] = this; }
+  static PageLinks* FromWebContents(content::WebContents* c) { return All().contains(c) ? All()[c] : nullptr; }
+  content::WebContents& GetWebContents() { return *contents_; }
+  static void Refresh(content::WebContents* contents);
+  std::string PageKey();
+  bool PeeksOtherSites();
+  std::string ConfigJson();
+  bool ConfigCurrent();
+  std::string SnapshotConfig();
+  void PushConfig();
+  void SyncAllFrames(bool rebind = false);
+  void FrameCommitted(content::RenderFrameHost* frame, bool restored);
+};
+__LINKS__
+int main() {
+  content::RenderFrameHost first{1, ""}, second{2, ""}, third{3, ""};
+  content::WebContents page{{&first}, "tab"}, stranger{{}, ""};
+  PageLinks links(&page);
+  links.SyncAllFrames(true);
+  page.frames = {&second};
+  links.FrameCommitted(&second, false);
+  links.SyncAllFrames();
+  for (auto* frame : {&first, &second}) assert(frame->config.find("modifier=shift") != std::string::npos);
+  page.key.clear();
+  PageLinks::Refresh(&stranger);
+  PageLinks::Refresh(&page);
+  assert(second.config == "{}" && first.config != "{}");
+  page.frames = {&first};
+  links.FrameCommitted(&first, true);
+  assert(first.config == "{}");
+  page.frames = {&third};
+  links.SyncAllFrames(true);
+  assert(third.config == "{}");
+  page.key = "back";
+  links.FrameCommitted(&third, false);
+  assert(third.config.find("modifier=shift") != std::string::npos);
+  std::puts("ok");
+}
+'''
+
+
 def body(source, signature):
     start = source.index(signature)
     depth, end = 1, source.index('{', start) + 1
@@ -359,19 +454,22 @@ def body(source, signature):
 
 
 class TabsInAppWindowsTests(unittest.TestCase):
-    def walk(self, host, source, signatures):
-        core = CORE.read_text()
-        shared = '\n'.join(body(core, name) for name in (
-            'bool DesktopHostCore::HandleBrowserCreated(', 'void DesktopHostCore::ReleaseTabsInApp(', 'void DesktopHostCore::HandleTabRemoved('))
-        methods = '\n'.join(body(source.read_text(), name) for name in signatures)
+    def run_program(self, source):
         with tempfile.TemporaryDirectory(prefix='ardia-app-windows-') as directory:
-            program = pathlib.Path(directory) / 'walk.cc'
-            program.write_text(PRELUDE.replace('__CORE__', shared) + host.replace('__HOST__', methods) + WALK)
+            program = pathlib.Path(directory) / 'program.cc'
+            program.write_text(source)
             binary = program.with_suffix('')
             subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-O1', '-g', '-Wall', '-Wextra', '-fsanitize=address,undefined',
                             str(program), '-o', str(binary)], check=True, text=True, timeout=180)
             result = subprocess.run([str(binary)], text=True, timeout=120, capture_output=True, env={**os.environ, 'UBSAN_OPTIONS': 'halt_on_error=1'})
         self.assertEqual((result.returncode, result.stdout), (0, 'ok\n'), result.stderr)
+
+    def walk(self, host, source, signatures):
+        core = CORE.read_text()
+        shared = '\n'.join(body(core, name) for name in (
+            'bool DesktopHostCore::HandleBrowserCreated(', 'void DesktopHostCore::ReleaseTabsInApp(', 'void DesktopHostCore::HandleTabRemoved('))
+        methods = '\n'.join(body(source.read_text(), name) for name in signatures)
+        self.run_program(PRELUDE.replace('__CORE__', shared) + host.replace('__HOST__', methods) + WALK)
 
     @unittest.skipUnless(shutil.which(os.environ.get('CXX', 'c++')), 'no C++ compiler')
     def test_linux_lets_go_of_a_tab_once_an_app_window_has_it(self):
@@ -385,6 +483,14 @@ class TabsInAppWindowsTests(unittest.TestCase):
             'void Host::ReleaseTabsInApp(', 'void Host::LetGoOfMovedTab(', 'void Host::OnTabStripModelChanged('))
         created = body(WINDOWS.read_text(), 'void Host::OnBrowserCreated(')
         self.assertIn('ReleaseTabsInApp(browser->GetTabStripModel());', created)
+
+    @unittest.skipUnless(shutil.which(os.environ.get('CXX', 'c++')), 'no C++ compiler')
+    def test_windows_takes_the_peek_keys_from_a_moved_page_and_from_its_cached_ones(self):
+        links, session = LINKS.read_text(), LINKS_SESSION.read_text()
+        methods = [body(links, f'{name}(') for name in ('std::string PageLinks::PageKey', 'bool PageLinks::PeeksOtherSites', 'void PageLinks::Refresh', 'std::string PageLinks::ConfigJson')]
+        methods += [body(session, f'{name}(') for name in (
+            'bool PageLinks::ConfigCurrent', 'std::string PageLinks::SnapshotConfig', 'void PageLinks::PushConfig', 'void PageLinks::SyncAllFrames', 'void PageLinks::FrameCommitted')]
+        self.run_program(KEYS.replace('__LINKS__', '\n'.join(methods)))
 
 
 if __name__ == '__main__':
