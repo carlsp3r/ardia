@@ -5,6 +5,10 @@ namespace ardia_win {
 
 void RaiseLowThreadsForShutdown();
 
+void RaiseLowThreadsUntilNoneIsLeft();
+
+void KeepThreadsRaisedWhileQuitting(void* network_process);
+
 }
 
 #endif
