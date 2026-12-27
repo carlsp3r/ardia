@@ -1,0 +1,9 @@
+note Two windows, a folder with a split, a second profile and a Top App, all from the example scene
+wait 4
+control tabs.get {"tab": "t-mail"}
+control tabs.get {"tab": "t-two"}
+control windows.get {"window": "w-right"}
+control splits.list {}
+note Both sides started from film-scene-written.json
+wait 1
+shot scene
